@@ -54,14 +54,12 @@ This repository includes:
 ---
 
 ### Strategy Optimization with MAB  
-- Integrated **Multi-Armed Bandit algorithms** (e.g., Epsilon-Greedy, UCB, Exp3)  
-- Simulated different reward environments (stationary & adversarial)  
-- Used bandits to optimize:
-  - Strike price selection
-  - Entry/exit timing
-  - Hedging ratios
-- Added performance plots and logging to analyze convergence behavior of bandit arms  
-- Compared MAB-optimized vs. static strategies in terms of Sharpe ratio, drawdown, and win rate
+- Implemented 12 bandit algorithms (e.g., Epsilon-Greedy, UCB1, Thompson Sampling, Exp3) and compared their regret  
+- Tuned the options strategy's wing width, exit deviation and direction threshold with UCB1  
+- Checked the tuned settings on unseen days: they did not reliably beat the defaults ([results](Project_root/README.md#bandit-tuning))
+
+### Live Engine  
+- Event-driven `asyncio` engine that runs the same strategies on live Delta Exchange data through `ccxt`, with paper fills or testnet orders
 
 ---
 
@@ -82,7 +80,7 @@ This repository includes:
 
 - **Language**: Python  
 - **Libraries**:  
-  `pandas`, `numpy`, `matplotlib`, `scipy`, `seaborn`, `scikit-learn`, `gym`, `optuna`  
+  `pandas`, `numpy`, `matplotlib`, `scipy`, `requests`, `ccxt`, `pytest`  
 - **Tools**:
   - Jupyter Notebooks (research + prototyping)
   - Delta Exchange API (data source)
