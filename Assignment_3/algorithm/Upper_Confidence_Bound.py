@@ -104,5 +104,6 @@ def simulate_ucb1(T=10000, K=10):
     chosen_arms = algo.chosen_arms
     return rewards, avg_reward, best_arm_counts / T, true_probs, cumulative_regret, freq_over_time, ucb_history, chosen_arms
 
-rewards, avg_reward, best_arm_freq, true_probs, cumulative_regret, freq_over_time, ucb_history, chosen_arms = simulate_ucb1()
-plot_evaluation(rewards, cumulative_regret, best_arm_freq, freq_over_time, ucb_history, chosen_arms, true_probs)
+if __name__ == "__main__":
+    rewards, avg_reward, best_arm_freq, true_probs, cumulative_regret, freq_over_time, ucb_history, chosen_arms = simulate_ucb1()
+    plot_evaluation(rewards, cumulative_regret, best_arm_freq, freq_over_time, ucb_history, chosen_arms, true_probs)
