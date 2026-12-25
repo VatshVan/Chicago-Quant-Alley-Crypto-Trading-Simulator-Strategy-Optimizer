@@ -14,7 +14,6 @@ from scipy.signal import savgol_filter
 SAVE_DIR = os.path.dirname(os.path.abspath(__file__))  # stats/ folder
 PNL_FILE = os.path.join(SAVE_DIR, "pnl_history.csv")
 EXEC_FILE = os.path.join(SAVE_DIR, "execution_log.csv")
-FUTURE_FILE = os.path.join(SAVE_DIR, "../data/futures.csv")
 
 # Define constants
 def compute_drawdown(pnl_series):
@@ -40,11 +39,11 @@ def print_metrics(df):
     print(f"Median PnL        : {pnl.median():.2f}")
     print(f"Std Dev of PnL    : {pnl.std():.2f}")
 
-    if returns.std() > 0:
-        sharpe = (returns.mean() / returns.std()) * np.sqrt(252 * 24 * 12)  # 5-min bars
-    else:
-        sharpe = 0.0
-    print(f"Sharpe Ratio      : {sharpe:.2f}")
+    # Daily PnL, annualized over 365 days because crypto trades every day
+    daily = pnl.resample("D").last().ffill()
+    daily = daily.diff().fillna(daily.iloc[0])
+    sharpe = daily.mean() / daily.std() * np.sqrt(365) if daily.std() > 0 else 0.0
+    print(f"Sharpe Ratio      : {sharpe:.2f} (from only {len(daily)} days)")
 
     drawdown = compute_drawdown(pnl)
     print(f"Max Drawdown      : {drawdown.min():.2f}")
@@ -56,29 +55,29 @@ def print_metrics(df):
 
 # Compute trade statistics from execution log
 def compute_trade_stats(exec_df):
-    entries = exec_df[exec_df["tag"] == "entry"].reset_index(drop=True)
-    exits = exec_df[exec_df["tag"] == "exit"].reset_index(drop=True)
+    # A contract is opened and closed once, so its two fills make one leg
+    pnls, holds = [], []
+    for _, fills in exec_df.groupby("symbol"):
+        e, x = fills[fills["tag"] == "entry"], fills[fills["tag"] == "exit"]
+        if len(e) != 1 or len(x) != 1:
+            continue
+        e, x = e.iloc[0], x.iloc[0]
+        sign = 1 if e["side"] == "BUY" else -1
+        pnls.append(sign * (x["price"] - e["price"]) * e["quantity"])
+        holds.append((x["time"] - e["time"]).total_seconds() / 60)
 
-    paired = min(len(entries), len(exits))
-    wins, losses, pnls, holds = 0, 0, [], []
-
-    for i in range(paired):
-        e, x = entries.iloc[i], exits.iloc[i]
-        if e["side"] == "SELL":
-            pnl = (e["price"] - x["price"]) * e["quantity"]
-        else:
-            pnl = (x["price"] - e["price"]) * e["quantity"]
-        pnls.append(pnl)
-        wins += pnl > 0
-        losses += pnl < 0
-        holds.append((pd.to_datetime(x["time"]) - pd.to_datetime(e["time"])).total_seconds() / 60)
+    paired = len(pnls)
+    if not paired:
+        print("[WARN] No completed trades.")
+        return
+    wins, losses = sum(p > 0 for p in pnls), sum(p < 0 for p in pnls)
 
     print("\n_____ Trade Stats _____")
-    print(f"Total Trades       : {paired}")
-    print(f"Winning Trades     : {wins}")
-    print(f"Losing Trades      : {losses}")
+    print(f"Option legs traded : {paired}")
+    print(f"Winning legs       : {wins}")
+    print(f"Losing legs        : {losses}")
     print(f"Win Rate           : {(wins / paired * 100):.2f}%")
-    print(f"Avg PnL / Trade    : {np.mean(pnls):.2f}")
+    print(f"Avg PnL / leg      : {np.mean(pnls):.2f}")
     print(f"Avg Hold Time (min): {np.mean(holds):.2f}")
 
 # Plot cumulative PnL and drawdown
@@ -138,7 +137,7 @@ def plot_rolling_sharpe(df, window_hours=168, avg_window=25):
 
     roll_mean = returns.rolling(window=N, min_periods=N).mean()
     roll_std = returns.rolling(window=N, min_periods=N).std().clip(lower=1e-4)
-    sharpe = (roll_mean / roll_std) * np.sqrt(252 * 24)
+    sharpe = (roll_mean / roll_std) * np.sqrt(365 * 24)
     sharpe = sharpe.dropna()
 
     if sharpe.empty:
@@ -205,12 +204,7 @@ if __name__ == "__main__":
             df_exec = pd.read_csv(EXEC_FILE, parse_dates=["time"]).sort_values("time")
             compute_trade_stats(df_exec)
 
-            if os.path.exists(FUTURE_FILE):
-                future_df = pd.read_csv(FUTURE_FILE)
-            else:
-                print("[WARN] futures.csv not found for entry/exit plotting.")
-
         except Exception as e:
             print(f"[ERROR] Failed to process execution_log.csv: {e}")
     else:
-        print("[WARN] execution_log.csv not found. Skipping trade stats and entry/exit plot.")
+        print("[WARN] execution_log.csv not found. Skipping trade stats.")

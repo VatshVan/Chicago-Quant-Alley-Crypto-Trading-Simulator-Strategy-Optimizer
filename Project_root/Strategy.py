@@ -3,183 +3,118 @@
 Strategy.py
 This module implements a trading strategy for options based on futures prices,
 using Market Direction Rules for entry and exit.
+
+Once a day at 13:00 UTC it compares the futures price with the day's first price:
+  up more than 0.5%   -> bull call spread
+  down more than 0.5% -> bear put spread
+  otherwise           -> iron butterfly (sell ATM call and put, buy wings)
 '''
-import os
 import pandas as pd
-import numpy as np
-from datetime import datetime, time
+from config import EXPIRY_OFFSET_DAYS
 
 class Strategy:
-    def __init__(self, simulator):
+    def __init__(self, simulator, direction_threshold=0.005, exit_deviation=0.01,
+                 pnl_limit=500, wing_steps=2, quantity=0.1, entry_hour=13,
+                 min_hold_minutes=5):
         self.sim = simulator
-        # State flags
-        self.entry_done = False
-        self.exit_done = False
-        self.entry_price = None
-        self.legs = []                # list of (symbol, side)
-        self.trade_log = []
-        self.current_day = None
-        self.last_entry_time = None
-        self.min_hold_minutes = 5     # minimum hold time before exit
-        
-        # Load futures (underlying) data: assume file data/futures.csv with 5-min bars
-        fut_path = os.path.join("data", "futures.csv")
-        self.futures_df = pd.read_csv(fut_path)
-        self.futures_df["time"] = pd.to_datetime(self.futures_df["time"], unit="s")
-        self.futures_df.set_index("time", inplace=True)
-        
-        # Entry time at 13:00 each day
-        start = self.sim.startDate.date()
-        self.entry_time = datetime.combine(start, time(13, 0))
-        print(f"[DEBUG] Strategy will enter at {self.entry_time.time()} each day")
+        self.direction_threshold = direction_threshold
+        self.exit_deviation = exit_deviation
+        self.pnl_limit = pnl_limit
+        self.wing_steps = wing_steps
+        self.quantity = quantity
+        self.entry_hour = entry_hour
+        self.min_hold = pd.Timedelta(minutes=min_hold_minutes)
 
-    def onMarketData(self, row):
-        now = row["time"]
-        today = now.date()
-        sym = row["Symbol"]
-        
-        # New day reset & forced exit
-        if today != self.current_day:
-            self._on_new_day(today, row["close"])
-        
-        # Only consider option ticks for entry/exit but use futures for pricing
-        if not self.entry_done and not self.exit_done and now >= self.entry_time:
-            # get futures price at entry timestamp
-            fut_price = self._get_futures_price_at(self.entry_time)
-            if fut_price is None:
-                print(f"[ERROR] No futures price at {self.entry_time}")
-                return
-            
-            # decide direction
-            self.entry_price = fut_price
-            direction = self._select_direction(fut_price)
-            # extract trade date from this option row
-            trade_date = row["TradeDate"]
-            
-            # build legs for each direction
-            if direction == "BULLISH":
-                atm, wing = self._get_spread_strikes(trade_date, fut_price)
-                if atm is None:
-                    print(f"[WARN] No call strikes for {trade_date}")
-                    return
-                # Bull Call Spread: buy ATM call, sell next OTM call
-                self._enter_leg(trade_date, "C", atm, "BUY")
-                self._enter_leg(trade_date, "C", wing, "SELL")
-            
-            elif direction == "BEARISH":
-                atm, wing = self._get_spread_strikes(trade_date, fut_price, opt="P")
-                if atm is None:
-                    print(f"[WARN] No put strikes for {trade_date}")
-                    return
-                # Bear Put Spread: buy OTM put, sell ATM put
-                self._enter_leg(trade_date, "P", wing, "BUY")
-                self._enter_leg(trade_date, "P", atm,  "SELL")
-            
-            else:  # NEUTRAL
-                ci, co = self._get_wing_strikes(trade_date, fut_price, "C")
-                pi, po = self._get_wing_strikes(trade_date, fut_price, "P")
-                if ci is None or pi is None:
-                    print(f"[WARN] Not enough strikes for Iron Condor on {trade_date}")
-                    return
-                # Iron Condor: sell ATM legs, buy wings
-                self._enter_leg(trade_date, "C", ci, "SELL")
-                self._enter_leg(trade_date, "P", pi, "SELL")
-                self._enter_leg(trade_date, "C", co, "BUY")
-                self._enter_leg(trade_date, "P", po, "BUY")
-            
-            self.entry_done = True
-            self.last_entry_time = now
-            print(f"[ENTRY {direction}] {today} {now.time()} ATM={fut_price:.2f}")
-        
-        # Exit logic after minimum hold
-        if self.entry_done and not self.exit_done:
-            held = (now - self.last_entry_time).total_seconds() / 60
-            if held < self.min_hold_minutes:
-                return
-            fut_now = self._get_futures_price_at(now)
-            if fut_now is None:
-                return
-            dev = abs(fut_now - self.entry_price) / self.entry_price
-            pnl = self.sim.pnl_history[-1]["pnl"] if self.sim.pnl_history else 0.0
-            if dev > 0.01 or pnl > 500 or pnl < -500:
-                # unwind all legs
-                for leg_sym, leg_side in self.legs:
-                    side = "BUY" if leg_side == "SELL" else "SELL"
-                    price = self.sim.currentPrice.get(leg_sym, row["close"])
-                    self.sim.onOrder(leg_sym, side, 0.1, price)
-                self.exit_done = True
-                print(f"[EXIT] {today} {now.time()} Dev={dev:.4f} PnL={pnl:.2f}")
+        self.trade_log = []
+        self.legs = []             # open position: list of (symbol, side)
+        self.current_day = None
+        self.day_open = None       # first futures price of the day
+        self.traded_today = False
+        self.must_close = False    # position carried past midnight
+        self.entry_price = None
+        self.entry_time = None
+        self.entry_pnl = 0.0       # portfolio PnL just before entry
+
+    def onMarketData(self, now):
+        if now.date() != self.current_day:
+            self.current_day = now.date()
+            self.day_open = None
+            self.traded_today = False
+            self.must_close = bool(self.legs)
+
+        price = self.sim.getFuturesPrice()
+        if price is None:
+            return
+        if self.day_open is None:
+            self.day_open = price
+
+        if self.legs:
+            if self.must_close or self._should_exit(now, price):
+                self._close()
+        elif not self.traded_today and now.hour >= self.entry_hour:
+            self._open(now, price)
+
+    def _should_exit(self, now, price):
+        if now - self.entry_time < self.min_hold:
+            return False
+        deviation = abs(price - self.entry_price) / self.entry_price
+        trade_pnl = self.sim.getPnl() - self.entry_pnl
+        return deviation > self.exit_deviation or abs(trade_pnl) > self.pnl_limit
+
+    def _open(self, now, price):
+        expiry = (now + pd.Timedelta(days=EXPIRY_OFFSET_DAYS)).strftime("%d%m%y")
+        legs = self.pick_legs(price, expiry)
+        if not legs:
+            return                 # strikes not quoted yet; try again on the next candle
+        self.entry_pnl = self.sim.getPnl()
+        for symbol, side in legs:
+            self.sim.onOrder(symbol, side, self.quantity)
+        self.legs = legs
+        self.entry_price = price
+        self.entry_time = now
+        self.traded_today = True
+
+    def _close(self):
+        # All legs or none, so a missing quote never leaves half a position open
+        if any(self.sim.getPrice(symbol) is None for symbol, _ in self.legs):
+            return
+        for symbol, side in self.legs:
+            self.sim.onOrder(symbol, "BUY" if side == "SELL" else "SELL", self.quantity)
+        self.legs = []
+        self.must_close = False
+
+    def pick_legs(self, price, expiry):
+        '''Returns [(symbol, side), ...], or [] if a needed strike is not quoted.'''
+        move = price / self.day_open - 1
+        if move > self.direction_threshold:
+            return self._legs(price, expiry, [("C", 0, "BUY"), ("C", 1, "SELL")])
+        if move < -self.direction_threshold:
+            return self._legs(price, expiry, [("P", 0, "BUY"), ("P", -1, "SELL")])
+        w = self.wing_steps
+        return self._legs(price, expiry, [("C", 0, "SELL"), ("P", 0, "SELL"),
+                                          ("C", w, "BUY"), ("P", -w, "BUY")])
+
+    def _legs(self, price, expiry, spec):
+        '''spec: list of (option type, strikes away from ATM, side).'''
+        legs = []
+        for option_type, steps, side in spec:
+            strikes = self.sim.getStrikes(option_type, expiry)
+            if not strikes:
+                return []
+            i = strikes.index(min(strikes, key=lambda k: abs(k - price))) + steps
+            if not 0 <= i < len(strikes):
+                return []
+            legs.append((f"MARK:{option_type}-BTC-{strikes[i]}-{expiry}", side))
+        return legs
 
     def onTradeConfirmation(self, symbol, side, quantity, price):
-        # log trade
         self.trade_log.append({
             "symbol": symbol,
-            "side": side.upper(),
+            "side": side,
             "quantity": quantity,
             "price": price
         })
 
-    def _on_new_day(self, new_day, close_price):
-        self.current_day = new_day
-        self.entry_time = datetime.combine(new_day, time(13, 0))
-        if self.entry_done and not self.exit_done:
-            print(f"[FORCED EXIT] Carryover → Closing on {new_day}")
-            for leg_sym, leg_side in self.legs:
-                side = "BUY" if leg_side=="SELL" else "SELL"
-                self.sim.onOrder(leg_sym, side, 0.1, close_price)
-            self.exit_done = True
-        # reset state
-        self.entry_done = False
-        self.exit_done = False
-        self.entry_price = None
-        self.legs.clear()
-        self.last_entry_time = None
-        print(f"[NEW DAY] {new_day} state reset")
-
-    def _get_futures_price_at(self, dt):
-        df = self.futures_df[self.futures_df.index <= dt]
-        return df.iloc[-1]["close"] if not df.empty else None
-
-    def _select_direction(self, price):
-        # compare current price to entry
-        dev = (price - self.entry_price) / self.entry_price if self.entry_price else 0
-        if dev > 0.005: return "BULLISH"
-        if dev < -0.005: return "BEARISH"
-        return "NEUTRAL"
-
-    def _get_spread_strikes(self, trade_date, atm_price, opt="C"):
-        df = self.sim.df[(self.sim.df["TradeDate"]==trade_date) & (self.sim.df["Symbol"].str.contains(f":{opt}-"))]
-        strikes = sorted(df["Strike"].unique())
-        if not strikes: return None, None
-        atm = min(strikes, key=lambda k: abs(k-atm_price))
-        idx = strikes.index(atm)
-        wing = strikes[idx+1] if idx+1<len(strikes) else atm + (strikes[1]-strikes[0])
-        return atm, wing
-
-    def _get_wing_strikes(self, trade_date, atm_price, opt):
-        df = self.sim.df[(self.sim.df["TradeDate"]==trade_date) & (self.sim.df["Symbol"].str.contains(f":{opt}-"))]
-        strikes = sorted(df["Strike"].unique())
-        if not strikes: return None, None
-        atm = min(strikes, key=lambda k: abs(k-atm_price))
-        idx = strikes.index(atm)
-        step = strikes[1]-strikes[0] if len(strikes)>1 else 0
-        if opt=="C":
-            wing = strikes[idx+2] if idx+2<len(strikes) else atm+2*step
-        else:
-            wing = strikes[idx-2] if idx-2>=0 else atm-2*step
-        return atm, wing
-
-    def _enter_leg(self, trade_date, opt, strike, side):
-        # symbol format: MARK:<opt>-BTC-<strike>-<ddmmyy>
-        date_str = datetime.strptime(trade_date, "%d-%m-%Y").strftime("%d%m%y")
-        sym = f"MARK:{opt}-BTC-{strike}-{date_str}"
-        price = self.sim.currentPrice.get(sym, 0.0)
-        self.sim.onOrder(sym, side, 0.1, price)
-        self.legs.append((sym, side))
-
     def export_log(self, filename="trade_log.csv"):
-        if self.trade_log:
-            pd.DataFrame(self.trade_log).to_csv(filename, index=False)
-            print(f"[INFO] Trade log exported to {filename}")
-        else:
-            print("[INFO] No trades to export.")
+        pd.DataFrame(self.trade_log).to_csv(filename, index=False)
+        print(f"[INFO] {len(self.trade_log)} trades exported to {filename}")

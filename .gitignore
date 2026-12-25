@@ -1,0 +1,6 @@
+__pycache__/
+.pytest_cache/
+# Downloaded market data
+Project_root/data/*/
+Project_root/data/futures.csv
+api_errors.csv

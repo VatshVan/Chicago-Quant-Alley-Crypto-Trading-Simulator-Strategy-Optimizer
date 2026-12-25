@@ -19,7 +19,7 @@ def filter_btc_futures(products):
     ]
 
 def fetch_candles_over(symbol, resolution="5m", days=7):
-    dt = datetime(2025, 5, 21, 13, 0, 0)
+    dt = datetime(2025, 5, 21)
     start_ts = calendar.timegm(dt.timetuple())
     all_candles = []
 
@@ -63,7 +63,7 @@ def main():
     rows = []
 
     for sym in symbols:
-        candles = fetch_candles_over(sym, days=30)
+        candles = fetch_candles_over(sym, days=31)
         for c in candles:
             key = (sym, c["time"])
             if key not in seen:
